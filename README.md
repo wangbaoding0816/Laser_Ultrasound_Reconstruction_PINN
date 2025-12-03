@@ -1,6 +1,22 @@
 # Laser_Ultrasound_Reconstruction_PINN
-Robust Sparse Wavefield Reconstruction and Defect Localization in Low-SNR Laser Ultrasonics Using Physics-Informed Neural Networks
+This repository contains the PyTorch implementation and datasets for the paper: **"[Robust Sparse Wavefield Reconstruction and Defect Localization in Low-SNR Laser Ultrasonics Using Physics-Informed Neural Networks]"**.
 
-Abstract: 
-Full-optical laser ultrasonics (LOU) provides broadband, non-contact wavefield measurements but is practically limited by low signal-to-noise ratios (SNR) and long scanning times. In these conditions, conventional interpolation and purely data-driven networks often fail to recover physically consistent fields. This study presents the first experimental validation of a PINN framework under simultaneously low-SNR and sparse sampling conditions in LOU. By embedding the two-dimensional (2D) wave equation into the learning process, the PINN ensures global physical consistency using only sparse supervision. Experiments on aluminum plates demonstrate that the method reconstructs high-fidelity wavefields from only three signal averages (SNR ≈ 6 dB), achieving quality comparable to 300-average full scans and reducing acquisition time by two orders of magnitude. Unlike U-Net baselines, which often degrade when applied to unseen data, the PINN generalizes robustly to new temporal regimes. Furthermore, the PDE residual naturally highlights defect boundaries, enabling label-free visualization without additional supervision. These results demonstrate that physics-informed learning offers a practical, noise-robust strategy for accelerating LOU acquisition and defect characterization. All experimental datasets, together with the PINN implementation, are made publicly available to support further research.
+We propose a Physics-Informed Neural Network (PINN) framework to reconstruct high-fidelity laser ultrasound signals from low-SNR measurements. The method is validated on both defect-free and defective samples.
 
+## 📂 Repository Structure
+
+```text
+.
+├── data/
+│   ├── defect_free/
+│   │   ├── low_snr/       # Input: Noisy signals (Defect-free)
+│   │   └── high_snr_gt/   # Ground Truth: Clean signals (Defect-free)
+│   ├── defective/
+│   │   ├── low_snr/       # Input: Noisy signals (Defective)
+│   │   └── high_snr_gt/   # Ground Truth: Clean signals (Defective)
+├── models/                # Saved checkpoints and pre-trained models
+├── src/                   # Source code for PINN, loss functions, etc.
+├── train.py               # Script to train the PINN
+├── evaluate.py            # Script to test and visualize results
+├── requirements.txt       # Python dependencies
+└── README.md

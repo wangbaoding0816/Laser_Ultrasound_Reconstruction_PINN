@@ -8,12 +8,16 @@ We propose a Physics-Informed Neural Network (PINN) framework to reconstruct hig
 ```text
 .
 ├── data/
-│   ├── defect_free/
-│   │   ├── low_snr/       # Input: Noisy signals (Defect-free)
-│   │   └── high_snr_gt/   # Ground Truth: Clean signals (Defect-free)
-│   ├── defective/
-│   │   ├── low_snr/       # Input: Noisy signals (Defective)
-│   │   └── high_snr_gt/   # Ground Truth: Clean signals (Defective)
+│   ├── intact/
+│   │   ├── low_snr/                # Input: Noisy signals (Intact samples)
+│   │   │   └── intact_low_snr.pkl
+│   │   └── high_snr_gt/            # Ground Truth: Clean signals (Intact samples)
+│   │       └── intact_high_snr_gt.pkl
+│   ├── damaged/
+│   │   ├── low_snr/                # Input: Noisy signals (Damaged samples)
+│   │   │   └── damaged_low_snr.pkl
+│   │   └── high_snr_gt/            # Ground Truth: Clean signals (Damaged samples)
+│   │       └── damaged_high_snr_gt.pkl
 ├── models/                # Saved checkpoints and pre-trained models
 ├── src/                   # Source code for PINN, loss functions, etc.
 ├── train.py               # Script to train the PINN

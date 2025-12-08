@@ -4,8 +4,6 @@ Physics-Informed Neural Network (PINN) for Ultrasonic Wavefield Reconstruction.
 This script trains a PINN to reconstruct dense wavefields from sparse measurements
 based on the 2D Wave Equation.
 
-Author: [Your Name/Lab Name]
-License: MIT
 """
 
 import os

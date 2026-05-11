@@ -29,6 +29,13 @@ plt.rcParams['axes.unicode_minus'] = False
 # ===========================
 FS = 10e6
 CROP = (245, 330)
+DX = 0.2e-3
+DY = 0.2e-3
+
+YOUNG_MODULUS = 70e9
+POISSON_RATIO = 0.33
+DENSITY = 2700.0
+THICKNESS = 0.2e-3
 
 TRAIN_RATIO = 0.25
 RAND_SEED = 42
@@ -56,7 +63,7 @@ def serp_idx_to_rc(i, ncols):
 def rc_to_serp_idx(r, c, ncols):
     return r*ncols + (c if r%2==0 else (ncols-1-c))
 
-def prepare_dataset_from_pkl(pkl_path, sampling_rate_hz, crop_cols=None):
+def prepare_dataset_from_pkl(pkl_path, sampling_rate_hz, crop_cols=None, dx=DX, dy=DY):
     df = pd.read_pickle(pkl_path)
 
     if crop_cols is not None:
@@ -99,7 +106,7 @@ def prepare_dataset_from_pkl(pkl_path, sampling_rate_hz, crop_cols=None):
         E = torch.mean(torch.abs(U), dim=0) + 1e-6
         E = E / torch.sum(E)
 
-    Lx = (C-1); Ly=(R-1); T=(Nt-1)*dt
+    Lx = (C-1) * dx; Ly=(R-1) * dy; T=(Nt-1)*dt
     sx = 2.0/Lx; sy=2.0/Ly; st=2.0/T
     return {
         'U': U, 'Ns': Ns, 'Nt': Nt, 'dt': dt,
@@ -107,6 +114,7 @@ def prepare_dataset_from_pkl(pkl_path, sampling_rate_hz, crop_cols=None):
         'R': R, 'C': C, 't_grid': t_grid,
         'r_orig': r_orig, 'c_orig': c_orig,
         'scale': scale, 'E_t': E,
+        'dx': dx, 'dy': dy,
         'sx': sx, 'sy': sy, 'st': st
     }
 
@@ -141,29 +149,41 @@ class PlainMLP(nn.Module):
     def forward(self, xyt):
         return self.net(xyt)
 
-class PINN2DWave(nn.Module):
-    def __init__(self):
+class KirchhoffLovePINN(nn.Module):
+    def __init__(self, young_modulus=YOUNG_MODULUS, poisson_ratio=POISSON_RATIO, density=DENSITY, thickness=THICKNESS):
         super().__init__()
         self.f = PlainMLP(in_dim=3, width=160, depth=6)
-        self.c_raw = nn.Parameter(torch.tensor(0.5))
-        self.softplus = nn.Softplus()
-    def c(self):
-        return self.softplus(self.c_raw) + 1e-6
+        self.register_buffer("young_modulus", torch.tensor(float(young_modulus), dtype=torch.float32))
+        self.register_buffer("poisson_ratio", torch.tensor(float(poisson_ratio), dtype=torch.float32))
+        self.register_buffer("density", torch.tensor(float(density), dtype=torch.float32))
+        self.register_buffer("thickness", torch.tensor(float(thickness), dtype=torch.float32))
+    def bending_rigidity(self):
+        return self.young_modulus * self.thickness ** 3 / (12.0 * (1.0 - self.poisson_ratio ** 2))
+    def wave_coeff(self):
+        return self.bending_rigidity() / (self.density * self.thickness)
     def u(self, xyt):
         return self.f(xyt)
-    # Note: pde_residual is not strictly needed for inference plotting, 
-    # but kept for class completeness if loading state_dict checks structure.
     def pde_residual(self, xyt, scales):
         sx = scales['sx']; sy = scales['sy']; st = scales['st']
-        u = self.u(xyt)
-        g = torch.autograd.grad(u, xyt, torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        ux, uy, ut = g[:, 0:1], g[:, 1:2], g[:, 2:3]
-        uxx = torch.autograd.grad(ux, xyt, torch.ones_like(ux), create_graph=True, retain_graph=True)[0][:, 0:1]
-        uyy = torch.autograd.grad(uy, xyt, torch.ones_like(uy), create_graph=True, retain_graph=True)[0][:, 1:2]
-        utt = torch.autograd.grad(ut, xyt, torch.ones_like(ut), create_graph=True, retain_graph=True)[0][:, 2:3]
-        alpha = (sx / st) ** 2
-        beta = (sy / st) ** 2
-        return utt - (self.c() ** 2) * (alpha * uxx + beta * uyy)
+        w = self.u(xyt)
+        g1 = torch.autograd.grad(w, xyt, torch.ones_like(w), create_graph=True, retain_graph=True)[0]
+        wx, wy, wt = g1[:, 0:1], g1[:, 1:2], g1[:, 2:3]
+        g2x = torch.autograd.grad(wx, xyt, torch.ones_like(wx), create_graph=True, retain_graph=True)[0]
+        g2y = torch.autograd.grad(wy, xyt, torch.ones_like(wy), create_graph=True, retain_graph=True)[0]
+        g2t = torch.autograd.grad(wt, xyt, torch.ones_like(wt), create_graph=True, retain_graph=True)[0]
+        wxx, wyy, wtt = g2x[:, 0:1], g2y[:, 1:2], g2t[:, 2:3]
+        g3xx = torch.autograd.grad(wxx, xyt, torch.ones_like(wxx), create_graph=True, retain_graph=True)[0]
+        g3yy = torch.autograd.grad(wyy, xyt, torch.ones_like(wyy), create_graph=True, retain_graph=True)[0]
+        wxxx, wxxy, wyyy = g3xx[:, 0:1], g3xx[:, 1:2], g3yy[:, 1:2]
+        g4xxxx = torch.autograd.grad(wxxx, xyt, torch.ones_like(wxxx), create_graph=True, retain_graph=True)[0]
+        g4xxyy = torch.autograd.grad(wxxy, xyt, torch.ones_like(wxxy), create_graph=True, retain_graph=True)[0]
+        g4yyyy = torch.autograd.grad(wyyy, xyt, torch.ones_like(wyyy), create_graph=True, retain_graph=True)[0]
+        wxxxx, wxxyy, wyyyy = g4xxxx[:, 0:1], g4xxyy[:, 1:2], g4yyyy[:, 1:2]
+        coeff = self.wave_coeff()
+        beta_x = coeff * (sx ** 4) / (st ** 2)
+        beta_xy = coeff * (sx ** 2) * (sy ** 2) / (st ** 2)
+        beta_y = coeff * (sy ** 4) / (st ** 2)
+        return wtt + beta_x * wxxxx + 2.0 * beta_xy * wxxyy + beta_y * wyyyy
 
 def predict_time_slice_on_full_grid(model, bundle, t_idx, device='cpu'):
     R, C = bundle['R'], bundle['C']
@@ -247,7 +267,7 @@ def run_high_snr_comparison_mode():
     Nt = bundle_sparse['Nt']
 
     # ----------- Model Loading -----------
-    model = PINN2DWave().to(device)
+    model = KirchhoffLovePINN().to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
 
@@ -329,7 +349,7 @@ def run_high_snr_comparison_mode():
             fig_line, ax_line = plt.subplots(figsize=(8, 5))
 
             ax_line.plot(y_mm, sig_full_plot, label="Full Raw (Noisy)", linewidth=1.0)
-            ax_line.plot(y_mm, sig_pred_plot, label="PINN Recon", linewidth=2.0)
+            ax_line.plot(y_mm, sig_pred_plot, label="KL-PINN Recon", linewidth=2.0)
             ax_line.plot(y_mm, sig_gt_plot, label="High-SNR GT", linestyle="--", linewidth=2.0
                          , color="black",)
 
@@ -386,7 +406,7 @@ def run_high_snr_comparison_mode():
             ax.grid(which='minor', color='gray', linestyle='-', linewidth=0.5, alpha=0.5)
             ax.tick_params(which="minor", bottom=False, left=False)
 
-        titles = ["1. Full Raw (Noisy)", "2. Sparse Input (Raw)", "3. PINN Recon", "4. High-SNR GT", "5. Diff"]
+        titles = ["1. Full Raw (Noisy)", "2. Sparse Input (Raw)", "3. KL-PINN Recon", "4. High-SNR GT", "5. Diff"]
         imgs = [img_full_noisy, img_sparse, img_pred, img_gt, img_diff]
         cmaps = ['viridis', cmap_sparse, 'viridis', 'viridis', 'viridis']
         interps = ['nearest', 'nearest', 'bicubic', 'bicubic', 'nearest']

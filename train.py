@@ -1,8 +1,8 @@
 """
-Physics-Informed Neural Network (PINN) for Ultrasonic Wavefield Reconstruction.
+Kirchhoff-Love Physics-Informed Neural Network (KL-PINN) for ultrasonic wavefield reconstruction.
 
 This script trains a PINN to reconstruct dense wavefields from sparse measurements
-based on the 2D Wave Equation.
+using the Kirchhoff-Love thin-plate equation.
 
 """
 
@@ -26,7 +26,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # Utilities
 # ===========================
 def get_args():
-    parser = argparse.ArgumentParser(description="PINN for Wavefield Reconstruction")
+    parser = argparse.ArgumentParser(description="KL-PINN for Wavefield Reconstruction")
 
     # I/O
     # Modified: Set default path and removed required=True
@@ -40,12 +40,15 @@ def get_args():
     parser.add_argument('--crop', type=int, nargs=2, default=[245, 330], help='Crop columns (start end)')
     parser.add_argument('--rows', type=int, default=None, help='Manual override for grid rows (if not in filename)')
     parser.add_argument('--cols', type=int, default=None, help='Manual override for grid cols (if not in filename)')
+    parser.add_argument('--dx', type=float, default=0.2e-3, help='Grid spacing along x in meters')
+    parser.add_argument('--dy', type=float, default=0.2e-3, help='Grid spacing along y in meters')
 
     # Training Hyperparameters
     parser.add_argument('--epochs', type=int, default=10000, help='Total training epochs')
     parser.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--train_ratio', type=float, default=0.25, help='Ratio of spatial points used for training')
     parser.add_argument('--batch_spatial', type=int, default=1024, help='Spatial batch size')
+    parser.add_argument('--batch_pde', type=int, default=512, help='PDE collocation batch size')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
 
     # Physics / PINN Terms
@@ -53,6 +56,14 @@ def get_args():
     parser.add_argument('--warmup', type=int, default=2000, help='Epochs before PDE loss starts')
     parser.add_argument('--anneal', type=int, default=3000, help='Epochs to anneal PDE weight')
     parser.add_argument('--roi', type=int, nargs=4, default=[0, 100, 0, 50], help='ROI bounds: x0 x1 y0 y1')
+    parser.add_argument('--pde_edge_margin', type=int, default=3, help='Pixels excluded near ROI/domain boundary for fourth-order KL derivatives')
+    parser.add_argument('--pde_delta', type=float, default=0.1, help='Huber delta for KL PDE residual')
+
+    # Kirchhoff-Love plate parameters
+    parser.add_argument('--young_modulus', type=float, default=70e9, help="Young's modulus in Pa")
+    parser.add_argument('--poisson_ratio', type=float, default=0.33, help="Poisson's ratio")
+    parser.add_argument('--density', type=float, default=2700.0, help='Density in kg/m^3')
+    parser.add_argument('--thickness', type=float, default=0.2e-3, help='Plate thickness in meters')
 
     return parser.parse_args()
 
@@ -64,7 +75,7 @@ def serp_idx_to_rc(i, ncols):
     return r, c
 
 
-def prepare_dataset(pkl_path, sampling_rate_hz, crop_cols=None, force_r=None, force_c=None):
+def prepare_dataset(pkl_path, sampling_rate_hz, crop_cols=None, force_r=None, force_c=None, dx=0.2e-3, dy=0.2e-3):
     """
     Loads and normalizes the ultrasonic dataset.
 
@@ -131,7 +142,7 @@ def prepare_dataset(pkl_path, sampling_rate_hz, crop_cols=None, force_r=None, fo
         E = torch.mean(torch.abs(U), dim=0) + 1e-6
         E = E / torch.sum(E)
 
-    Lx, Ly = (C - 1), (R - 1)
+    Lx, Ly = (C - 1) * dx, (R - 1) * dy
     T_total = (Nt - 1) * dt
 
     return {
@@ -140,6 +151,7 @@ def prepare_dataset(pkl_path, sampling_rate_hz, crop_cols=None, force_r=None, fo
         'R': R, 'C': C, 't_grid': t_grid,
         'r_orig': r_orig, 'c_orig': c_orig,
         'scale': scale, 'E_t': E,
+        'dx': dx, 'dy': dy, 'lx_phys': Lx, 'ly_phys': Ly,
         'sx': 2.0 / Lx, 'sy': 2.0 / Ly, 'st': 2.0 / T_total
     }
 
@@ -148,7 +160,10 @@ def build_output_dir(args, pkl_path):
     base_name = os.path.splitext(os.path.basename(pkl_path))[0]
     x0, x1, y0, y1 = args.roi
     roi_tag = f"ROI_x{x0}-{x1}_y{y0}-{y1}"
-    run_tag = f"PINN_{roi_tag}_TR{args.train_ratio}_ep{args.epochs}"
+    run_tag = (
+        f"KL-PINN_{roi_tag}_TR{args.train_ratio}_ep{args.epochs}"
+        f"_pde{args.w_pde:.0e}_h{args.thickness * 1e3:.3f}mm"
+    )
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = os.path.join(args.output_dir, f"{base_name}__{run_tag}__{ts}")
     os.makedirs(out_dir, exist_ok=True)
@@ -175,42 +190,57 @@ class PlainMLP(nn.Module):
         return self.net(xyt)
 
 
-class PINN2DWave(nn.Module):
-    """Physics-Informed Neural Network with learnable wave speed."""
+class KirchhoffLovePINN(nn.Module):
+    """Kirchhoff-Love thin-plate PINN."""
 
-    def __init__(self):
+    def __init__(self, young_modulus=70e9, poisson_ratio=0.33, density=2700.0, thickness=0.2e-3):
         super().__init__()
         self.f = PlainMLP(in_dim=3, width=160, depth=6)
-        # Learnable wave speed parameter (initialized roughly to 0.5 normalized)
-        self.c_raw = nn.Parameter(torch.tensor(0.5))
-        self.softplus = nn.Softplus()
+        self.register_buffer("young_modulus", torch.tensor(float(young_modulus), dtype=torch.float32))
+        self.register_buffer("poisson_ratio", torch.tensor(float(poisson_ratio), dtype=torch.float32))
+        self.register_buffer("density", torch.tensor(float(density), dtype=torch.float32))
+        self.register_buffer("thickness", torch.tensor(float(thickness), dtype=torch.float32))
 
-    def c(self):
-        """Returns the physical wave speed (positive)."""
-        return self.softplus(self.c_raw) + 1e-6
+    def bending_rigidity(self):
+        return self.young_modulus * self.thickness ** 3 / (12.0 * (1.0 - self.poisson_ratio ** 2))
+
+    def wave_coeff(self):
+        return self.bending_rigidity() / (self.density * self.thickness)
 
     def u(self, xyt):
         return self.f(xyt)
 
     def pde_residual(self, xyt, scales):
-        """Calculates the Wave Equation residual using Autograd."""
+        """Calculates the Kirchhoff-Love residual with fourth-order spatial derivatives."""
         sx, sy, st = scales['sx'], scales['sy'], scales['st']
-        u = self.u(xyt)
+        w = self.u(xyt)
 
         # First derivatives
-        g = torch.autograd.grad(u, xyt, torch.ones_like(u), create_graph=True)[0]
-        ux, uy, ut = g[:, 0:1], g[:, 1:2], g[:, 2:3]
+        g1 = torch.autograd.grad(w, xyt, torch.ones_like(w), create_graph=True, retain_graph=True)[0]
+        wx, wy, wt = g1[:, 0:1], g1[:, 1:2], g1[:, 2:3]
 
         # Second derivatives
-        uxx = torch.autograd.grad(ux, xyt, torch.ones_like(ux), create_graph=True)[0][:, 0:1]
-        uyy = torch.autograd.grad(uy, xyt, torch.ones_like(uy), create_graph=True)[0][:, 1:2]
-        utt = torch.autograd.grad(ut, xyt, torch.ones_like(ut), create_graph=True)[0][:, 2:3]
+        g2x = torch.autograd.grad(wx, xyt, torch.ones_like(wx), create_graph=True, retain_graph=True)[0]
+        g2y = torch.autograd.grad(wy, xyt, torch.ones_like(wy), create_graph=True, retain_graph=True)[0]
+        g2t = torch.autograd.grad(wt, xyt, torch.ones_like(wt), create_graph=True, retain_graph=True)[0]
+        wxx, wyy, wtt = g2x[:, 0:1], g2y[:, 1:2], g2t[:, 2:3]
 
-        # PDE: u_tt - c^2 * (u_xx + u_yy) = 0
-        # Correcting for normalization scales
-        alpha = (sx / st) ** 2
-        beta = (sy / st) ** 2
-        return utt - (self.c() ** 2) * (alpha * uxx + beta * uyy)
+        # Third and fourth derivatives for biharmonic plate term
+        g3xx = torch.autograd.grad(wxx, xyt, torch.ones_like(wxx), create_graph=True, retain_graph=True)[0]
+        g3yy = torch.autograd.grad(wyy, xyt, torch.ones_like(wyy), create_graph=True, retain_graph=True)[0]
+        wxxx, wxxy, wyyy = g3xx[:, 0:1], g3xx[:, 1:2], g3yy[:, 1:2]
+
+        g4xxxx = torch.autograd.grad(wxxx, xyt, torch.ones_like(wxxx), create_graph=True, retain_graph=True)[0]
+        g4xxyy = torch.autograd.grad(wxxy, xyt, torch.ones_like(wxxy), create_graph=True, retain_graph=True)[0]
+        g4yyyy = torch.autograd.grad(wyyy, xyt, torch.ones_like(wyyy), create_graph=True, retain_graph=True)[0]
+        wxxxx, wxxyy, wyyyy = g4xxxx[:, 0:1], g4xxyy[:, 1:2], g4yyyy[:, 1:2]
+
+        coeff = self.wave_coeff()
+        beta_x = coeff * (sx ** 4) / (st ** 2)
+        beta_xy = coeff * (sx ** 2) * (sy ** 2) / (st ** 2)
+        beta_y = coeff * (sy ** 4) / (st ** 2)
+
+        return wtt + beta_x * wxxxx + 2.0 * beta_xy * wxxyy + beta_y * wyyyy
 
 
 # ===========================
@@ -241,15 +271,22 @@ def make_data_sampler(bundle, train_idx, batch_spatial, batch_time=None):
     return sample
 
 
-def make_pde_sampler(bundle, roi, batch_pde=4096):
+def make_pde_sampler(bundle, roi, batch_pde=512, edge_margin=3):
     """Creates a generator for Collocation points (PDE constraint)."""
     R, C = bundle['R'], bundle['C']
     mask = np.zeros((R, C), dtype=bool)
     x0, x1, y0, y1 = roi
     mask[y0:y1, x0:x1] = True  # Only sample PDE inside ROI
+    if edge_margin > 0:
+        mask[:edge_margin, :] = False
+        mask[-edge_margin:, :] = False
+        mask[:, :edge_margin] = False
+        mask[:, -edge_margin:] = False
 
     yy, xx = np.where(mask)
     coords = np.stack([yy, xx], axis=1)
+    if coords.shape[0] == 0:
+        raise ValueError("PDE sampling mask is empty. Reduce --pde_edge_margin or check --roi.")
 
     def sample():
         sel = coords[np.random.randint(0, coords.shape[0], size=(batch_pde,))]
@@ -269,9 +306,14 @@ def make_pde_sampler(bundle, roi, batch_pde=4096):
 
 def train_model(args, bundle, train_idx, device):
     data_sampler = make_data_sampler(bundle, train_idx, args.batch_spatial, batch_time=bundle['Nt'])
-    pde_sampler = make_pde_sampler(bundle, args.roi, batch_pde=2048)
+    pde_sampler = make_pde_sampler(bundle, args.roi, batch_pde=args.batch_pde, edge_margin=args.pde_edge_margin)
 
-    model = PINN2DWave().to(device)
+    model = KirchhoffLovePINN(
+        young_modulus=args.young_modulus,
+        poisson_ratio=args.poisson_ratio,
+        density=args.density,
+        thickness=args.thickness,
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
@@ -300,8 +342,9 @@ def train_model(args, bundle, train_idx, device):
 
             xyt_p = pde_sampler().to(device)
             res = model.pde_residual(xyt_p, scales)
-            # Huber loss for robustness against outliers in residual
-            loss_pde = torch.where(torch.abs(res) < 0.05, 0.5 * res ** 2, 0.05 * (torch.abs(res) - 0.5 * 0.05)).mean()
+            # Huber loss for robustness against outliers in the fourth-order residual
+            delta = args.pde_delta
+            loss_pde = torch.where(torch.abs(res) < delta, 0.5 * res ** 2, delta * (torch.abs(res) - 0.5 * delta)).mean()
 
         loss = loss_data + w_eff * loss_pde
 
@@ -314,11 +357,12 @@ def train_model(args, bundle, train_idx, device):
             log = {
                 'epoch': ep, 'loss': loss.item(),
                 'data': loss_data.item(), 'pde': loss_pde.item(),
-                'c': model.c().item(), 'lr': scheduler.get_last_lr()[0]
+                'D': model.bending_rigidity().item(), 'coeff': model.wave_coeff().item(),
+                'lr': scheduler.get_last_lr()[0]
             }
             history.append(log)
             print(
-                f"[{ep}/{args.epochs}] Loss: {loss.item():.2e} (Data: {loss_data.item():.2e}, PDE: {loss_pde.item():.2e}) | c: {log['c']:.3f}")
+                f"[{ep}/{args.epochs}] Loss: {loss.item():.2e} (Data: {loss_data.item():.2e}, PDE: {loss_pde.item():.2e}) | D: {log['D']:.3e}")
 
     return model, pd.DataFrame(history)
 
@@ -367,7 +411,7 @@ def save_plots(model, bundle, history, args, device, out_dir):
     ax[0].imshow(u_gt, vmin=vmin, vmax=vmax, cmap='viridis')
     ax[0].set_title("Ground Truth")
     ax[1].imshow(u_pred, vmin=vmin, vmax=vmax, cmap='viridis')
-    ax[1].set_title("PINN Prediction")
+    ax[1].set_title("KL-PINN Prediction")
     diff = ax[2].imshow(u_gt - u_pred, vmin=-vmax / 2, vmax=vmax / 2, cmap='RdBu')
     ax[2].set_title("Difference")
     plt.colorbar(diff, ax=ax[2])
@@ -391,7 +435,7 @@ if __name__ == "__main__":
 
     # 1. Data Prep
     try:
-        bundle = prepare_dataset(args.input, args.fs, args.crop, args.rows, args.cols)
+        bundle = prepare_dataset(args.input, args.fs, args.crop, args.rows, args.cols, args.dx, args.dy)
     except Exception as e:
         print(f"Error loading data: {e}")
         exit(1)
@@ -416,7 +460,7 @@ if __name__ == "__main__":
     model, history = train_model(args, bundle, train_idx, device)
 
     # 5. Save
-    torch.save(model.state_dict(), os.path.join(out_dir, "model.pth"))
+    torch.save(model.state_dict(), os.path.join(out_dir, "model_final.pth"))
     history.to_csv(os.path.join(out_dir, "history.csv"), index=False)
 
     # 6. Eval

@@ -48,5 +48,3 @@ python train.py ^
   --dx 0.2e-3 ^
   --dy 0.2e-3
 ```
-
-Models trained with the earlier second-order wave-equation PINN are not compatible with the current KL-PINN model class and should be retrained.
